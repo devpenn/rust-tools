@@ -5,11 +5,9 @@
 //!
 //! 安全第一(详见 `PLAN.md`):
 //! - 6 步纵深路径防御(非 canonicalize 单层)
-//! - trash-only 可逆默认(不可关闭),manifest + restore / purge
+//! - 移到系统废纸篓(trash crate),由系统提供可逆性
 //! - flock 锁文件优先 + 整目录原子 rename(进程安全)
 //! - 三层 Tier:Safe(默认)/ Regenerable(opt-in)/ Discovery(只扫描)
-//!
-//! 共识规划:Planner -> Architect -> Critic 两轮,APPROVE(deliberate 模式)。
 
 pub mod core;
 pub mod report;

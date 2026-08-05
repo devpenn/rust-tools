@@ -10,12 +10,11 @@ use std::time::Duration;
 use eframe::egui;
 use egui_plot::{Line, Plot, PlotPoints};
 
-use dev_cleaner::core::manifest::Manifest;
 use dev_cleaner::core::path_guardian::PathGuardian;
 use dev_cleaner::core::rule::Rule;
 use dev_cleaner::core::tier::Tier;
 use dev_cleaner::engine::{
-    load_active_rules, run_clean, run_restore, run_scan, ExecStats, ScanResult,
+    load_active_rules, run_clean, run_scan, ExecStats, ScanResult,
 };
 use dev_cleaner::report::summary::CleanSummary;
 
@@ -137,14 +136,12 @@ enum CleanerState {
     Idle,
     Scanning,
     Cleaning,
-    Restoring,
 }
 
 /// 后台线程 -> UI 线程的消息。
 enum BackgroundResult {
     Scan(Result<ScanResult, String>),
-    Clean(Result<(CleanSummary, ExecStats, String), String>),
-    Restore(Result<usize, String>),
+    Clean(Result<(CleanSummary, ExecStats), String>),
 }
 
 /// 磁盘清理面板。
@@ -161,10 +158,6 @@ struct CleanerPanel {
     last_summary: Option<CleanSummary>,
     /// 最近一次清理执行统计。
     last_stats: Option<ExecStats>,
-    /// 最近一次清理 run-id(用于还原)。
-    last_run_id: Option<String>,
-    /// 还原区输入的 run-id。
-    restore_run_id: String,
     /// 待显示的错误信息。
     error: Option<String>,
     /// 待显示的提示信息。
@@ -189,8 +182,6 @@ impl CleanerPanel {
             scan_result: None,
             last_summary: None,
             last_stats: None,
-            last_run_id: None,
-            restore_run_id: String::new(),
             error: None,
             info: None,
             confirm_clean: false,
@@ -231,7 +222,7 @@ impl CleanerPanel {
                         }
                     },
                     BackgroundResult::Clean(res) => match res {
-                        Ok((summary, stats, run_id)) => {
+                        Ok((summary, stats)) => {
                             self.info = Some(format!(
                                 "清理完成: {} 项, {} (跳过 {} 拒绝 {})",
                                 stats.cleaned,
@@ -241,18 +232,7 @@ impl CleanerPanel {
                             ));
                             self.last_summary = Some(summary);
                             self.last_stats = Some(stats);
-                            self.last_run_id = Some(run_id);
                             self.scan_result = None;
-                            self.state = CleanerState::Idle;
-                        }
-                        Err(e) => {
-                            self.error = Some(e);
-                            self.state = CleanerState::Idle;
-                        }
-                    },
-                    BackgroundResult::Restore(res) => match res {
-                        Ok(n) => {
-                            self.info = Some(format!("已还原 {} 项", n));
                             self.state = CleanerState::Idle;
                         }
                         Err(e) => {
@@ -276,7 +256,7 @@ impl CleanerPanel {
                 section_heading(ui, "磁盘清理");
                 ui.label(
                     egui::RichText::new(
-                        "基于 dev-cleaner:trash-only 可逆清理, 6 步路径防御, manifest 审计。",
+                        "基于 dev-cleaner:移到废纸篓清理, 6 步路径防御。",
                     )
                     .weak()
                     .small(),
@@ -290,7 +270,6 @@ impl CleanerPanel {
                         ui.label(match self.state {
                             CleanerState::Scanning => "扫描中…",
                             CleanerState::Cleaning => "清理中…",
-                            CleanerState::Restoring => "还原中…",
                             CleanerState::Idle => "",
                         });
                     });
@@ -310,8 +289,6 @@ impl CleanerPanel {
                 self.render_actions(ui, ctx);
                 ui.add_space(6.0);
                 self.render_candidates(ui);
-                ui.add_space(6.0);
-                self.render_restore(ui, ctx);
                 ui.add_space(6.0);
                 self.render_report(ui);
             });
@@ -412,7 +389,7 @@ impl CleanerPanel {
             ui.add_space(4.0);
             ui.colored_label(
                 egui::Color32::from_rgb(235, 180, 60),
-                format!("确认清理? 将删除 {} 项, 共 {} (移至隔离区, 可还原)", count, size),
+                format!("确认清理? 将删除 {} 项, 共 {} (移到废纸篓)", count, size),
             );
             ui.horizontal(|ui| {
                 if ui.button("确认清理").clicked() {
@@ -496,41 +473,6 @@ impl CleanerPanel {
                     ui.end_row();
                 }
             });
-    }
-
-    /// 还原区。
-    fn render_restore(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        section_heading(ui, "还原");
-        ui.horizontal(|ui| {
-            ui.label("Run ID:");
-            ui.text_edit_singleline(&mut self.restore_run_id);
-            let idle = self.state == CleanerState::Idle;
-            if ui.add_enabled(idle, egui::Button::new("还原")).clicked() {
-                let run_id = self.restore_run_id.trim().to_string();
-                if run_id.is_empty() {
-                    self.error = Some("请输入 run-id".into());
-                } else {
-                    self.start_restore(ctx, run_id);
-                }
-            }
-            if let Some(rid) = &self.last_run_id {
-                if ui.button("填入上次 run-id").clicked() {
-                    self.restore_run_id = rid.clone();
-                }
-            }
-        });
-    }
-
-    fn start_restore(&mut self, ctx: &egui::Context, run_id: String) {
-        let (tx, rx) = mpsc::channel();
-        self.bg_rx = Some(rx);
-        self.state = CleanerState::Restoring;
-        let ctx = ctx.clone();
-        thread::spawn(move || {
-            let result = restore_background(run_id);
-            let _ = tx.send(BackgroundResult::Restore(result));
-            ctx.request_repaint();
-        });
     }
 
     /// 报告区:最近一次清理摘要。
@@ -632,19 +574,42 @@ fn scan_background(rules: Vec<Rule>, tier: Option<Tier>) -> Result<ScanResult, S
     })
 }
 
-fn clean_background(rules: Vec<Rule>, tier: Option<Tier>) -> Result<(CleanSummary, ExecStats, String), String> {
-    let mut manifest = Manifest::new_run().map_err(|e| e.to_string())?;
-    let run_id = manifest.run_id().to_string();
-    let mut total = ExecStats::default();
+fn clean_background(rules: Vec<Rule>, tier: Option<Tier>) -> Result<(CleanSummary, ExecStats), String> {
+    // 先 scan 获取候选(用于构建按 tier/tool 分组的报告)
+    let mut all_candidates: Vec<dev_cleaner::engine::Candidate> = Vec::new();
+    let mut total_skipped = 0u64;
+    let mut total_rejected = 0u64;
 
     for rule in &rules {
-        // Discovery tier 不删
+        if !rule.tier.deletes() {
+            continue;
+        }
+        match PathGuardian::new(rule.allowed_roots.clone()) {
+            Ok(guardian) => match run_scan(std::slice::from_ref(rule), &guardian, tier) {
+                Ok(sr) => {
+                    total_skipped += sr.summary.skipped;
+                    total_rejected += sr.summary.rejected;
+                    all_candidates.extend(sr.candidates);
+                }
+                Err(e) => eprintln!("rule {} scan failed: {}", rule.id, e),
+            },
+            Err(e) => eprintln!("rule {} guardian failed: {}", rule.id, e),
+        }
+    }
+
+    let mut summary = CleanSummary::from_candidates(&all_candidates);
+    summary.skipped = total_skipped;
+    summary.rejected = total_rejected;
+
+    // clean(移到废纸篓)
+    let mut total = ExecStats::default();
+    for rule in &rules {
         if !rule.tier.deletes() {
             continue;
         }
         match PathGuardian::new(rule.allowed_roots.clone()) {
             Ok(guardian) => {
-                match run_clean(std::slice::from_ref(rule), &guardian, tier, &mut manifest, false) {
+                match run_clean(std::slice::from_ref(rule), &guardian, tier, false) {
                     Ok(stats) => {
                         total.cleaned += stats.cleaned;
                         total.cleaned_size += stats.cleaned_size;
@@ -661,13 +626,7 @@ fn clean_background(rules: Vec<Rule>, tier: Option<Tier>) -> Result<(CleanSummar
         }
     }
 
-    let (entries, _) = manifest.read_all();
-    let summary = CleanSummary::from_entries(&entries);
-    Ok((summary, total, run_id))
-}
-
-fn restore_background(run_id: String) -> Result<usize, String> {
-    run_restore(&run_id, None).map_err(|e| e.to_string())
+    Ok((summary, total))
 }
 
 fn tier_label(t: Tier) -> &'static str {

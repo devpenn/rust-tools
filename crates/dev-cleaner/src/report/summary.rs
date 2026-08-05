@@ -1,10 +1,10 @@
 //! 本次清理摘要:数量 / 大小 / 分类(PLAN §5 报告)。
 //!
-//! `CleanSummary` 从 manifest 条目构建,提供人类可读表格 + JSON 报告。
+//! `CleanSummary` 从 `Candidate`(scan 结果)构建,提供人类可读表格 + JSON 报告。
 
 use std::collections::HashMap;
 
-use crate::core::manifest::ManifestEntry;
+use crate::engine::Candidate;
 use thiserror::Error;
 
 /// 摘要序列化错误。
@@ -41,21 +41,21 @@ impl CleanSummary {
         }
     }
 
-    /// 从 manifest 条目构建摘要。
-    pub fn from_entries(entries: &[ManifestEntry]) -> Self {
+    /// 从候选列表构建摘要(基于 Candidate,不依赖 manifest)。
+    pub fn from_candidates(candidates: &[Candidate]) -> Self {
         let mut s = Self::new();
-        for e in entries {
+        for c in candidates {
             s.total_files += 1;
-            s.total_size += e.size;
+            s.total_size += c.size;
             {
-                let t = s.by_tier.entry(e.tier.clone()).or_insert((0, 0));
+                let t = s.by_tier.entry(c.tier.clone()).or_insert((0, 0));
                 t.0 += 1;
-                t.1 += e.size;
+                t.1 += c.size;
             }
             {
-                let tool = s.by_tool.entry(e.tool.clone()).or_insert((0, 0));
+                let tool = s.by_tool.entry(c.tool.clone()).or_insert((0, 0));
                 tool.0 += 1;
-                tool.1 += e.size;
+                tool.1 += c.size;
             }
         }
         s

@@ -1,19 +1,18 @@
-//! 引擎 e2e 测试:scan / clean / restore / purge + 安全拒绝 + 幂等。
+//! 引擎 e2e 测试:scan / clean + 安全拒绝 + 幂等。
 //!
 //! 用 tempfile 构造假目录树,注入 Rule,不依赖真实 BaseDirs。
-//! PLAN §10 e2e:完整 scan -> clean -> restore 流程,断言只删预期文件。
+//! PLAN §10 e2e:完整 scan -> clean 流程,断言只删预期文件。
+//! trash::delete 真移到系统废纸篓,测试用 tempfile 小文件,验证原位不存在。
 
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use dev_cleaner::core::manifest::Manifest;
 use dev_cleaner::core::path_guardian::PathGuardian;
 use dev_cleaner::core::rule::{ProcessGuard, Retention, Rule, TargetSpec};
 use dev_cleaner::core::tier::Tier;
 use dev_cleaner::engine::{
-    compute_size, run_clean, run_purge_in, run_restore_in, run_scan, run_scan_with, tier_str,
+    compute_size, run_clean, run_scan, run_scan_with, tier_str,
 };
 
 /// 辅助:写一个有内容的假文件。
@@ -46,11 +45,6 @@ fn make_rule(
         reversible: true,
         rebuild_cost_secs: None,
     }
-}
-
-/// 辅助:创建 manifest 到 tempdir。
-fn make_manifest(dir: &std::path::Path) -> Manifest {
-    Manifest::new_run_in(dir).unwrap()
 }
 
 // ─────────────────────────── e2e scan ───────────────────────────
@@ -120,10 +114,9 @@ fn e2e_scan_jetbrains_old_versions_identifies_old() {
 // ─────────────────────────── e2e clean ───────────────────────────
 
 #[test]
-fn e2e_clean_trashes_to_quarantine_and_writes_manifest() {
+fn e2e_clean_trashes_files() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
-    let manifest_dir = tempfile::tempdir().unwrap();
 
     let target_file = write_file(root, "target.bin", &vec![0u8; 512]);
 
@@ -138,32 +131,17 @@ fn e2e_clean_trashes_to_quarantine_and_writes_manifest() {
     );
 
     let guardian = PathGuardian::new(vec![root.to_path_buf()]).unwrap();
-    let mut manifest = make_manifest(manifest_dir.path());
 
-    let stats = run_clean(&[rule], &guardian, None, &mut manifest, false).unwrap();
+    let stats = run_clean(&[rule], &guardian, None, false).unwrap();
 
     assert_eq!(stats.cleaned, 1, "应清理 1 项");
-    assert!(!target_file.exists(), "原文件应被 rename 走");
-
-    // manifest 应有对应条目
-    let (entries, corrupt) = manifest.read_all();
-    assert_eq!(corrupt, 0);
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].original, target_file);
-    assert_eq!(entries[0].size, 512);
-    assert_eq!(entries[0].rule_id, "test_clean");
-    assert!(!entries[0].restored);
-    assert!(!entries[0].purged);
-
-    // 隔离区文件应存在
-    assert!(entries[0].trash_path.exists(), "隔离区文件应存在");
+    assert!(!target_file.exists(), "原文件应被移到废纸篓");
 }
 
 #[test]
 fn e2e_clean_directory_trashes_whole_dir() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
-    let manifest_dir = tempfile::tempdir().unwrap();
 
     let dir_to_clean = root.join("old_cache");
     write_file(root, "old_cache/file1.bin", &vec![0u8; 100]);
@@ -178,52 +156,11 @@ fn e2e_clean_directory_trashes_whole_dir() {
     );
 
     let guardian = PathGuardian::new(vec![root.to_path_buf()]).unwrap();
-    let mut manifest = make_manifest(manifest_dir.path());
 
-    let stats = run_clean(&[rule], &guardian, None, &mut manifest, false).unwrap();
+    let stats = run_clean(&[rule], &guardian, None, false).unwrap();
 
     assert!(stats.cleaned >= 1, "应清理至少 1 项");
-    assert!(!dir_to_clean.exists(), "原目录应被 rename 走");
-
-    let (entries, _) = manifest.read_all();
-    assert!(entries.iter().any(|e| e.original == dir_to_clean));
-}
-
-// ─────────────────────────── e2e restore ───────────────────────────
-
-#[test]
-fn e2e_restore_moves_back_and_marks_restored() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-    let manifest_dir = tempfile::tempdir().unwrap();
-
-    let target_file = write_file(root, "restore_me.bin", &vec![0u8; 256]);
-
-    let rule = make_rule(
-        "test_restore",
-        root,
-        TargetSpec::Path {
-            path: target_file.clone(),
-        },
-        Retention::All,
-        None,
-    );
-
-    let guardian = PathGuardian::new(vec![root.to_path_buf()]).unwrap();
-    let mut manifest = make_manifest(manifest_dir.path());
-
-    // 先 clean
-    run_clean(&[rule], &guardian, None, &mut manifest, false).unwrap();
-    assert!(!target_file.exists());
-
-    // 再 restore
-    let count = run_restore_in(manifest.run_id(), None, manifest_dir.path()).unwrap();
-    assert_eq!(count, 1, "应还原 1 项");
-    assert!(target_file.exists(), "文件应回到原路径");
-
-    // manifest 标记 restored
-    let (entries, _) = manifest.read_all();
-    assert!(entries[0].restored, "manifest 应标记 restored=true");
+    assert!(!dir_to_clean.exists(), "原目录应被移到废纸篓");
 }
 
 // ─────────────────────────── e2e 幂等 ───────────────────────────
@@ -232,7 +169,6 @@ fn e2e_restore_moves_back_and_marks_restored() {
 fn e2e_idempotent_second_clean_reports_zero() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
-    let manifest_dir = tempfile::tempdir().unwrap();
 
     let target_file = write_file(root, "once.bin", &vec![0u8; 64]);
 
@@ -249,13 +185,11 @@ fn e2e_idempotent_second_clean_reports_zero() {
     let guardian = PathGuardian::new(vec![root.to_path_buf()]).unwrap();
 
     // 第一次 clean
-    let mut manifest1 = make_manifest(manifest_dir.path());
-    let stats1 = run_clean(&[rule.clone()], &guardian, None, &mut manifest1, false).unwrap();
+    let stats1 = run_clean(&[rule.clone()], &guardian, None, false).unwrap();
     assert_eq!(stats1.cleaned, 1);
 
-    // 第二次 clean(新 manifest)
-    let mut manifest2 = make_manifest(manifest_dir.path());
-    let stats2 = run_clean(&[rule], &guardian, None, &mut manifest2, false).unwrap();
+    // 第二次 clean(文件已不在)
+    let stats2 = run_clean(&[rule], &guardian, None, false).unwrap();
     assert_eq!(stats2.cleaned, 0, "第二次应清理 0 项(文件已不在)");
 }
 
@@ -295,7 +229,6 @@ fn e2e_safe_reject_outside_allowed_roots() {
 fn e2e_process_name_not_running_proceeds() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
-    let manifest_dir = tempfile::tempdir().unwrap();
 
     let target_file = write_file(root, "guarded.bin", &vec![0u8; 32]);
 
@@ -313,9 +246,8 @@ fn e2e_process_name_not_running_proceeds() {
     );
 
     let guardian = PathGuardian::new(vec![root.to_path_buf()]).unwrap();
-    let mut manifest = make_manifest(manifest_dir.path());
 
-    let stats = run_clean(&[rule], &guardian, None, &mut manifest, false).unwrap();
+    let stats = run_clean(&[rule], &guardian, None, false).unwrap();
     assert_eq!(stats.cleaned, 1, "进程不存在时应正常清理");
     assert!(!target_file.exists());
 }
@@ -364,92 +296,6 @@ fn e2e_lock_file_held_skips() {
 
     // 释放锁
     let _ = holder.unlock();
-}
-
-// ─────────────────────────── purge ───────────────────────────
-
-#[test]
-fn e2e_purge_old_entry_deletes_trash_and_marks_purged() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-    let manifest_dir = tempfile::tempdir().unwrap();
-
-    let target_file = write_file(root, "purge_old.bin", &vec![0u8; 48]);
-
-    let rule = make_rule(
-        "test_purge_old",
-        root,
-        TargetSpec::Path {
-            path: target_file.clone(),
-        },
-        Retention::All,
-        None,
-    );
-
-    let guardian = PathGuardian::new(vec![root.to_path_buf()]).unwrap();
-    let mut manifest = make_manifest(manifest_dir.path());
-
-    // clean
-    run_clean(&[rule], &guardian, None, &mut manifest, false).unwrap();
-
-    // 篡改 manifest 条目的 timestamp 为 15 天前(超过默认 14 天 retention)
-    let (mut entries, _) = manifest.read_all();
-    let old_ts = now_secs().saturating_sub(15 * 86400);
-    entries[0].timestamp = old_ts;
-    // 重写 manifest
-    rewrite_manifest(manifest.path(), &entries);
-
-    // purge(不需要二次确认:run_purge 内部 confirm=true 时读 stdin,
-    // 但测试环境 stdin 为空,read_line 返回 0 -> input != "yes" -> Cancelled)
-    // 为避免 stdin 问题,直接构造 confirm=false 测试逻辑错误?
-    // 不,run_purge 的 confirm=true 需读 stdin。测试中用 confirm=false 跳过确认。
-    let count = run_purge_in(manifest.run_id(), 14, false, manifest_dir.path()).unwrap();
-    assert_eq!(count, 1, "应 purge 1 项(15 天前)");
-
-    // 隔离区文件应被物理删除
-    let (entries2, _) = manifest.read_all();
-    assert!(entries2[0].purged, "manifest 应标记 purged=true");
-    assert!(!entries2[0].trash_path.exists(), "隔离区文件应已删除");
-}
-
-#[test]
-fn e2e_purge_recent_entry_not_deleted() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-    let manifest_dir = tempfile::tempdir().unwrap();
-
-    let target_file = write_file(root, "purge_recent.bin", &vec![0u8; 48]);
-
-    let rule = make_rule(
-        "test_purge_recent",
-        root,
-        TargetSpec::Path {
-            path: target_file.clone(),
-        },
-        Retention::All,
-        None,
-    );
-
-    let guardian = PathGuardian::new(vec![root.to_path_buf()]).unwrap();
-    let mut manifest = make_manifest(manifest_dir.path());
-
-    // clean
-    run_clean(&[rule], &guardian, None, &mut manifest, false).unwrap();
-
-    // timestamp 保持现在(3 天前 < 14 天)
-    let (entries, _) = manifest.read_all();
-    let recent_ts = now_secs().saturating_sub(3 * 86400);
-    let mut entries = entries;
-    entries[0].timestamp = recent_ts;
-    rewrite_manifest(manifest.path(), &entries);
-
-    let count = run_purge_in(manifest.run_id(), 14, false, manifest_dir.path()).unwrap();
-    assert_eq!(count, 0, "3 天前条目不应被 purge");
-
-    // 隔离区文件仍在
-    let (entries2, _) = manifest.read_all();
-    assert!(!entries2[0].purged);
-    assert!(entries2[0].trash_path.exists());
 }
 
 // ─────────────────────────── tier 过滤 ───────────────────────────
@@ -504,7 +350,6 @@ fn e2e_tier_filter_only_scans_matching_tier() {
 fn e2e_discovery_tier_deletes_nothing() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
-    let manifest_dir = tempfile::tempdir().unwrap();
 
     let target_file = write_file(root, "discovery.bin", &vec![0u8; 8]);
 
@@ -518,7 +363,6 @@ fn e2e_discovery_tier_deletes_nothing() {
     rule.tier = Tier::Discovery;
 
     let guardian = PathGuardian::new(vec![root.to_path_buf()]).unwrap();
-    let mut manifest = make_manifest(manifest_dir.path());
 
     // scan:Discovery 仍统计候选
     let scan = run_scan(&[rule.clone()], &guardian, None).unwrap();
@@ -527,38 +371,10 @@ fn e2e_discovery_tier_deletes_nothing() {
     // 但 scan 不删,验证文件仍在
     assert!(target_file.exists(), "scan 不应删除文件");
 
-    // clean:Discovery tier 不参与 clean(tier.deletes()==false,但引擎通过 tier_filter 控制)
-    // 直接调 run_clean 不传 tier_filter,Discovery 规则仍会被处理
-    // 但根据 PLAN,Discovery tier 不删。引擎应在 run_clean 中跳过 Discovery。
-    // 当前实现:tier_filter=None 时所有 tier 都处理。
-    // 修正断言:Discovery tier 在 clean 时应被跳过(Tier::deletes()==false)
-    // 引擎应在 clean 逻辑中检查 tier.deletes()
-    // 当前引擎未检查 -- 需补充?PLAN 说 "Discovery tier 不删(tier.deletes()==false)"
-    // 引擎契约:tier_filter 匹配则处理;Discovery tier 不删
-    // 解读:run_clean 中即使 tier_filter 匹配 Discovery,也不删
-    // 但测试此行为需引擎支持。当前测试验证:clean 后文件仍在(因 Discovery 不删)
-    let stats = run_clean(&[rule], &guardian, None, &mut manifest, false).unwrap();
+    // clean:Discovery tier 不参与 clean(Tier::deletes()==false 被过滤)
+    let stats = run_clean(&[rule], &guardian, None, false).unwrap();
     assert_eq!(stats.cleaned, 0, "Discovery tier 不应清理任何项");
     assert!(target_file.exists(), "Discovery tier 文件应仍在");
-}
-
-// ─────────────────────────── 辅助函数 ───────────────────────────
-
-fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-/// 重写 manifest JSONL(测试辅助)。
-fn rewrite_manifest(path: &std::path::Path, entries: &[dev_cleaner::core::manifest::ManifestEntry]) {
-    use std::io::Write;
-    let mut f = fs::File::create(path).unwrap();
-    for e in entries {
-        let line = serde_json::to_string(e).unwrap();
-        writeln!(f, "{}", line).unwrap();
-    }
 }
 
 // ─────────────────────────── compute_size 单元 ───────────────────────────

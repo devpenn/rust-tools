@@ -1,12 +1,12 @@
-//! 执行引擎:扫描 / 清理 / 还原 / purge(PLAN §5 架构、§4 场景2 进程安全)。
+//! 执行引擎:扫描 / 清理(PLAN §5 架构、§4 场景2 进程安全)。
 //!
-//! 引擎是集成层,调用 path_guardian / rule / manifest / report / rules 模块,
+//! 引擎是集成层,调用 path_guardian / rule / report / rules 模块,
 //! 不重定义它们的类型。设计为可注入规则(便于测试,PLAN §10 e2e)。
 //!
 //! # 安全约束
 //!
-//! - **trash-only**:唯一删除原语 = `std::fs::rename` 到隔离区(同卷原子)。
-//!   无 `rm` / `remove_dir_all` 路径(purge 例外,见 `run_purge`)。
+//! - **trash-only**:唯一删除原语 = `trash::delete`(移到系统废纸篓)。
+//!   无 `rm` / `remove_dir_all` / `rename` 到隔离区路径。
 //! - **6 步路径校验**:每个候选调 `PathGuardian::validate_target`。
 //! - **进程安全**:`LockFile` 用 `fs2::try_lock_exclusive`(非阻塞);
 //!   `ProcessName` 用 `sysinfo` 遍历进程名。运行中 -> 跳过。
@@ -19,7 +19,6 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::core::manifest::{Manifest, ManifestEntry};
 use crate::core::path_guardian::{GuardError, PathGuardian};
 use crate::core::rule::{
     is_current_version, ProcessGuard, Retention, Rule, RuleId, TargetSpec,
@@ -38,16 +37,8 @@ use tracing::{info, warn};
 pub enum EngineError {
     #[error("I/O 错误: {0}")]
     Io(#[from] io::Error),
-    #[error("manifest 错误: {0}")]
-    Manifest(#[from] crate::core::manifest::ManifestError),
     #[error("路径安全错误: {0}")]
     Guard(#[from] GuardError),
-    #[error("无法定位 data 目录用于隔离区")]
-    NoDataDir,
-    #[error("隔离区创建失败: {0}")]
-    QuarantineSetup(String),
-    #[error("manifest 未找到 run_id: {0}")]
-    RunNotFound(String),
     #[error("用户取消操作")]
     Cancelled,
 }
@@ -57,7 +48,7 @@ pub enum EngineError {
 /// 单个清理候选(scan 结果条目)。
 #[derive(Debug, Clone)]
 pub struct Candidate {
-    /// 候选路径(canonicalize 前,用于后续 validate + rename)。
+    /// 候选路径(canonicalize 前,用于后续 validate + trash)。
     pub path: PathBuf,
     /// 字节大小(文件 = len,目录 = 递归求和)。
     pub size: u64,
@@ -65,6 +56,8 @@ pub struct Candidate {
     pub rule_id: RuleId,
     /// 来源 tier(字符串形式,便于报告)。
     pub tier: String,
+    /// 来源工具名(by_tool 统计用;与 rule_id 独立,对应 Rule.tool)。
+    pub tool: String,
 }
 
 /// 扫描结果:摘要 + 候选列表。
@@ -77,11 +70,11 @@ pub struct ScanResult {
 /// 执行统计(用于退出码判定)。
 #[derive(Debug, Clone, Default)]
 pub struct ExecStats {
-    /// 成功 trash 到隔离区的数量。
+    /// 成功 trash 到系统废纸篓的数量。
     pub cleaned: u64,
     /// 成功 trash 的字节数。
     pub cleaned_size: u64,
-    /// 因进程运行中跳过的数量。
+    /// 因进程运行中 / trash 失败跳过的数量。
     pub skipped: u64,
     /// 因路径安全校验拒绝的数量。
     pub rejected: u64,
@@ -103,7 +96,7 @@ impl ExecStats {
 
 // ─────────────────────────── tier 字符串映射 ───────────────────────────
 
-/// Tier -> 字符串(ManifestEntry.tier 用 String,不改 tier.rs)。
+/// Tier -> 字符串(报告用)。
 pub fn tier_str(t: Tier) -> &'static str {
     match t {
         Tier::Safe => "safe",
@@ -188,8 +181,8 @@ pub fn is_process_running(guard: &ProcessGuard) -> bool {
                     use fs2::FileExt;
                     match file.try_lock_exclusive() {
                         Ok(()) => {
-                            // 锁成功:进程未运行。释放锁供后续 rename 使用。
-                            // 注意:释放后至 rename 仍有 TOCTOU 窗口(PLAN §4 场景2 残余声明)。
+                            // 锁成功:进程未运行。释放锁供后续 trash 使用。
+                            // 注意:释放后至 trash 仍有 TOCTOU 窗口(PLAN §4 场景2 残余声明)。
                             let _ = file.unlock();
                             false
                         }
@@ -498,38 +491,6 @@ fn jetbrains_app_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-// ─────────────────────────── 隔离区 ───────────────────────────
-
-/// 获取隔离区根目录:`data_local_dir/dev-cleaner/quarantine/`。
-fn quarantine_root() -> Result<PathBuf, EngineError> {
-    let base = directories::BaseDirs::new()
-        .ok_or(EngineError::NoDataDir)?
-        .data_local_dir()
-        .to_path_buf();
-    Ok(base.join("dev-cleaner").join("quarantine"))
-}
-
-/// 为本次 run 创建隔离区子目录。
-pub fn quarantine_dir(run_id: &str) -> Result<PathBuf, EngineError> {
-    let root = quarantine_root()?;
-    let dir = root.join(run_id);
-    fs::create_dir_all(&dir)
-        .map_err(|e| EngineError::QuarantineSetup(format!("{}: {}", dir.display(), e)))?;
-    Ok(dir)
-}
-
-/// 将原路径映射到隔离区路径。
-fn trash_path_for(quarantine: &Path, original: &Path) -> PathBuf {
-    // 用原路径的绝对形式做 hash-ish 映射:保留父目录结构扁平化
-    // 简化:用文件名 + 随机后缀避免冲突
-    let name = original
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "unknown".to_string());
-    let stamp = now_secs();
-    quarantine.join(format!("{}-{}", name, stamp))
-}
-
 // ─────────────────────────── run_scan ───────────────────────────
 
 /// 扫描:统计 size+count,不删,返回 ScanResult。
@@ -588,6 +549,7 @@ pub fn run_scan_with(
                         size,
                         rule_id: rule.id.clone(),
                         tier: tier_str(rule.tier).to_string(),
+                        tool: rule.tool.clone(),
                     });
                 }
                 Err(e) => {
@@ -605,9 +567,16 @@ pub fn run_scan_with(
     for c in &candidates {
         summary.total_files += 1;
         summary.total_size += c.size;
-        let t = summary.by_tier.entry(c.tier.clone()).or_insert((0, 0));
-        t.0 += 1;
-        t.1 += c.size;
+        {
+            let t = summary.by_tier.entry(c.tier.clone()).or_insert((0, 0));
+            t.0 += 1;
+            t.1 += c.size;
+        }
+        {
+            let tool = summary.by_tool.entry(c.tool.clone()).or_insert((0, 0));
+            tool.0 += 1;
+            tool.1 += c.size;
+        }
     }
 
     Ok(ScanResult { summary, candidates })
@@ -615,15 +584,16 @@ pub fn run_scan_with(
 
 // ─────────────────────────── run_clean ───────────────────────────
 
-/// 清理:trash 到隔离区,写 manifest。
+/// 清理:对每个待删项调 `trash::delete`(移到系统废纸篓)。
 ///
 /// `confirm = true` 时交互确认;`confirm = false`(`--yes`)跳过。
 /// 返回执行统计(用于退出码)。
+///
+/// trash::delete 失败时(权限/跨卷),记 skipped + tracing::warn,继续其余。
 pub fn run_clean(
     rules: &[Rule],
     guardian: &PathGuardian,
     tier_filter: Option<Tier>,
-    manifest: &mut Manifest,
     confirm: bool,
 ) -> Result<ExecStats, EngineError> {
     // Discovery tier 不删(Tier::deletes()==false),clean 时过滤掉
@@ -632,7 +602,7 @@ pub fn run_clean(
         .filter(|r| r.tier.deletes() && tier_matches(r.tier, tier_filter))
         .collect();
 
-    // 对 cleanable_rules 跑 scan(但 scan 签名要 &[Rule],这里收集后再跑)
+    // 对 cleanable_rules 跑 scan
     let owned: Vec<Rule> = cleanable_rules.into_iter().cloned().collect();
     let scan = run_scan_with(&owned, guardian, tier_filter, &jetbrains_app_dirs())?;
 
@@ -660,8 +630,6 @@ pub fn run_clean(
         }
     }
 
-    let quarantine = quarantine_dir(manifest.run_id())?;
-    let now = now_secs();
     let mut stats = ExecStats {
         skipped: scan.summary.skipped,
         rejected: scan.summary.rejected,
@@ -676,43 +644,18 @@ pub fn run_clean(
             continue;
         }
 
-        let trash_path = trash_path_for(&quarantine, &cand.path);
-
-        // 同卷 rename(原子);跨卷 rename 失败 -> 跳过(v1 简化)
-        match fs::rename(&cand.path, &trash_path) {
+        // 移到系统废纸篓
+        match trash::delete(&cand.path) {
             Ok(()) => {
-                let canonical = fs::canonicalize(&trash_path).unwrap_or_else(|_| trash_path.clone());
-
-                let entry = ManifestEntry {
-                    original: cand.path.clone(),
-                    canonical,
-                    size: cand.size,
-                    sha256: None,
-                    trash_path: trash_path.clone(),
-                    rule_id: cand.rule_id.clone(),
-                    tool: rule_tool_for(&owned, &cand.rule_id),
-                    tier: cand.tier.clone(),
-                    timestamp: now,
-                    restored: false,
-                    purged: false,
-                };
-
-                if let Err(e) = manifest.append(&entry) {
-                    warn!(error = %e, "manifest 写入失败,回滚 rename");
-                    // 回滚:把文件移回去
-                    let _ = fs::rename(&trash_path, &cand.path);
-                    continue;
-                }
-
                 stats.cleaned += 1;
                 stats.cleaned_size += cand.size;
-                info!(path = %cand.path.display(), size = cand.size, "已清理");
+                info!(path = %cand.path.display(), size = cand.size, "已清理(移到废纸篓)");
             }
             Err(e) => {
                 warn!(
                     path = %cand.path.display(),
                     error = %e,
-                    "rename 失败(可能跨卷),跳过"
+                    "trash::delete 失败(权限/跨卷),跳过"
                 );
                 stats.skipped += 1;
             }
@@ -720,174 +663,6 @@ pub fn run_clean(
     }
 
     Ok(stats)
-}
-
-/// 查找 rule_id 对应的 tool 名。
-fn rule_tool_for(rules: &[Rule], rule_id: &str) -> String {
-    rules
-        .iter()
-        .find(|r| r.id == rule_id)
-        .map(|r| r.tool.clone())
-        .unwrap_or_else(|| "unknown".to_string())
-}
-
-// ─────────────────────────── run_restore ───────────────────────────
-
-/// 还原:反向 rename(trash_path -> original),标记 restored。
-///
-/// `rule_filter` 可选过滤 rule_id。返回还原条数。
-/// 使用默认 manifest 目录。
-pub fn run_restore(run_id: &str, rule_filter: Option<&str>) -> Result<usize, EngineError> {
-    let manifest = Manifest::open(run_id).map_err(|_| EngineError::RunNotFound(run_id.to_string()))?;
-    run_restore_manifest(&manifest, rule_filter)
-}
-
-/// 还原(指定 manifest 目录,测试用)。
-pub fn run_restore_in(
-    run_id: &str,
-    rule_filter: Option<&str>,
-    dir: &Path,
-) -> Result<usize, EngineError> {
-    let manifest =
-        Manifest::open_in(run_id, dir).map_err(|_| EngineError::RunNotFound(run_id.to_string()))?;
-    run_restore_manifest(&manifest, rule_filter)
-}
-
-fn run_restore_manifest(manifest: &Manifest, rule_filter: Option<&str>) -> Result<usize, EngineError> {
-    let (entries, _corrupt) = manifest.read_all();
-
-    let mut count = 0usize;
-    let mut manifest = manifest.clone();
-
-    for entry in entries {
-        if entry.restored || entry.purged {
-            continue;
-        }
-        if let Some(filter) = rule_filter {
-            if entry.rule_id != filter {
-                continue;
-            }
-        }
-
-        // 反向 rename
-        match fs::rename(&entry.trash_path, &entry.original) {
-            Ok(()) => {
-                if let Err(e) = manifest.mark_restored(&entry.original) {
-                    warn!(
-                        original = %entry.original.display(),
-                        error = %e,
-                        "mark_restored 失败"
-                    );
-                }
-                count += 1;
-                info!(original = %entry.original.display(), "已还原");
-            }
-            Err(e) => {
-                warn!(
-                    trash = %entry.trash_path.display(),
-                    original = %entry.original.display(),
-                    error = %e,
-                    "还原 rename 失败"
-                );
-            }
-        }
-    }
-
-    Ok(count)
-}
-
-// ─────────────────────────── run_purge ───────────────────────────
-
-/// Purge:物理删除隔离区中超期的条目(唯一物理删除路径)。
-///
-/// `retention_days` 默认 14 天。`confirm = true` 需二次确认。
-/// 返回 purge 条数。使用默认 manifest 目录。
-pub fn run_purge(
-    run_id: &str,
-    retention_days: u64,
-    confirm: bool,
-) -> Result<usize, EngineError> {
-    let manifest = Manifest::open(run_id).map_err(|_| EngineError::RunNotFound(run_id.to_string()))?;
-    run_purge_manifest(&manifest, retention_days, confirm)
-}
-
-/// Purge(指定 manifest 目录,测试用)。
-pub fn run_purge_in(
-    run_id: &str,
-    retention_days: u64,
-    confirm: bool,
-    dir: &Path,
-) -> Result<usize, EngineError> {
-    let manifest =
-        Manifest::open_in(run_id, dir).map_err(|_| EngineError::RunNotFound(run_id.to_string()))?;
-    run_purge_manifest(&manifest, retention_days, confirm)
-}
-
-fn run_purge_manifest(
-    manifest: &Manifest,
-    retention_days: u64,
-    confirm: bool,
-) -> Result<usize, EngineError> {
-    let (entries, _corrupt) = manifest.read_all();
-
-    let now = now_secs();
-    let to_purge: Vec<_> = entries
-        .iter()
-        .filter(|e| !e.purged && crate::core::manifest::should_purge(e, retention_days, now))
-        .collect();
-
-    if to_purge.is_empty() {
-        println!("无可 purge 条目(均未超 {} 天)。", retention_days);
-        return Ok(0);
-    }
-
-    let total_size: u64 = to_purge.iter().map(|e| e.size).sum();
-    println!("待 purge: {} 项, {} 字节", to_purge.len(), total_size);
-    println!("警告:purge 是物理删除,不可恢复!");
-
-    if confirm {
-        print!("确认 purge? 输入 yes 继续: ");
-        io::stdout().flush().ok();
-        let mut input = String::new();
-        io::stdin().read_line(&mut input)?;
-        if input.trim() != "yes" {
-            return Err(EngineError::Cancelled);
-        }
-    }
-
-    let mut count = 0usize;
-    let mut manifest = manifest.clone();
-
-    for entry in to_purge {
-        let result = if entry.trash_path.is_dir() {
-            fs::remove_dir_all(&entry.trash_path)
-        } else {
-            fs::remove_file(&entry.trash_path)
-        };
-
-        match result {
-            Ok(()) => {
-                if let Err(e) = manifest.mark_purged(&entry.original) {
-                    warn!(
-                        original = %entry.original.display(),
-                        error = %e,
-                        "mark_purged 失败"
-                    );
-                }
-                count += 1;
-                info!(trash = %entry.trash_path.display(), "已 purge");
-            }
-            Err(e) => {
-                warn!(
-                    trash = %entry.trash_path.display(),
-                    error = %e,
-                    "purge 删除失败"
-                );
-            }
-        }
-    }
-
-    Ok(count)
 }
 
 // ─────────────────────────── 规则合并(Phase 3) ───────────────────────────
