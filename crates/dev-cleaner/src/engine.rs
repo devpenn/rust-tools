@@ -225,6 +225,7 @@ pub fn is_process_running(guard: &ProcessGuard) -> bool {
 ///
 /// 支持:
 /// - `*`:匹配单层(根下所有直接子条目)
+/// - `*<suffix>`:名字以 `<suffix>` 结尾的直接子条目(如 `*-updater` 匹配 electron-updater 残留)
 /// - `prefix/*`:匹配根下 `prefix/` 的直接子条目
 /// - `literal`:精确匹配
 ///
@@ -241,6 +242,20 @@ fn glob_candidates(root: &Path, pattern: &str) -> Vec<PathBuf> {
             }
         }
         return out;
+    }
+
+    if let Some(suffix) = pattern.strip_prefix('*') {
+        // `*<suffix>`:根下名字以 suffix 结尾的直接子条目(suffix 不含通配符)
+        if !suffix.contains('*') {
+            if let Ok(rd) = fs::read_dir(root) {
+                for entry in rd.flatten() {
+                    if entry.file_name().to_str().is_some_and(|n| n.ends_with(suffix)) {
+                        out.push(entry.path());
+                    }
+                }
+            }
+            return out;
+        }
     }
 
     if let Some(prefix) = pattern.strip_suffix("/*") {
@@ -690,4 +705,57 @@ pub fn merge_rules_dedup(built_in: Vec<Rule>, config_rules: Vec<Rule>) -> Vec<Ru
         }
     }
     rules
+}
+
+#[cfg(test)]
+mod glob_tests {
+    use super::glob_candidates;
+
+    #[test]
+    fn glob_suffix_matches_electron_updater_dirs() {
+        let root = tempfile::tempdir().unwrap();
+        for name in [
+            "@zcodedesktop-updater",
+            "echo-music-updater",
+            "Microsoft Edge",
+            "go-build",
+        ] {
+            std::fs::create_dir(root.path().join(name)).unwrap();
+        }
+        std::fs::write(root.path().join("some-file-updater"), b"x").unwrap();
+
+        let mut got = glob_candidates(root.path(), "*-updater");
+        got.sort();
+        let names: Vec<String> = got
+            .iter()
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect();
+
+        // 目录与同名后缀文件都命中(与 `*` 行为一致:返回所有直接子条目)
+        assert_eq!(
+            names,
+            vec![
+                "@zcodedesktop-updater".to_string(),
+                "echo-music-updater".to_string(),
+                "some-file-updater".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn glob_suffix_empty_root_or_no_match() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(glob_candidates(root.path(), "*-updater").is_empty());
+        std::fs::create_dir(root.path().join("updateR")).unwrap();
+        // 大小写敏感:不命中
+        assert!(glob_candidates(root.path(), "*-updater").is_empty());
+    }
+
+    #[test]
+    fn glob_star_still_matches_all_children() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("a")).unwrap();
+        std::fs::write(root.path().join("b.txt"), b"x").unwrap();
+        assert_eq!(glob_candidates(root.path(), "*").len(), 2);
+    }
 }

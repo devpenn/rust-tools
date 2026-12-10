@@ -7,7 +7,8 @@
 //! - `omc`: 旧版本缓存(KeepLatest 1)
 //! - `zed`: hang_traces、旧版 languages/node
 //! - `ccswitch`: WebKit/Caches 内容(按 bundle_id 解析沙盒容器)
-//! - `generic`: npm / Go / Homebrew / Cargo / pip(后期)
+//! - `updaters`: electron-updater 残留(`*-updater`)、macOS `~/Library/Updates`
+//! - `generic`: npm / Yarn / Go / Homebrew(缓存 + 旧版 portable-ruby)/ Cargo / pip
 
 pub mod jetbrains;
 pub mod codex;
@@ -15,6 +16,7 @@ pub mod claude;
 pub mod omc;
 pub mod zed;
 pub mod ccswitch;
+pub mod updaters;
 pub mod generic;
 
 use std::path::PathBuf;
@@ -54,6 +56,7 @@ pub fn all_rules(dirs: &directories::BaseDirs) -> Vec<Rule> {
     rules.extend(omc::rules(dirs));
     rules.extend(zed::rules(dirs));
     rules.extend(ccswitch::rules(dirs));
+    rules.extend(updaters::rules(dirs));
     rules.extend(generic::rules(dirs));
     rules
 }

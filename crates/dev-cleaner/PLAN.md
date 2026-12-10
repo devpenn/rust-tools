@@ -203,12 +203,16 @@ struct Rule {
 | OMC | 旧版本缓存 `KeepLatest(1)` |
 | Zed | hang_traces、旧版 languages/node |
 | ccswitch | WebKit/Caches 内容 |
+| electron-updater | `*-updater` 目录整体清理(2026-09 实测 ~940M,重下载零成本) |
+| macOS 系统更新 | `~/Library/Updates` 内容(已安装即过期) |
+| Homebrew portable-ruby | 旧版 `KeepLatest(1)`,等效 `brew cleanup` |
 
 ### Regenerable 层(opt-in)
 | 目标 | rebuild_cost |
 |---|---|
 | JetBrains 当前版 Caches | ~15min(重建索引) |
 | npm `~/.npm` | 低(重新下载) |
+| Yarn `<cache>/Yarn` | 低(重新下载,实测 1.7G) |
 | go-build | 低(重新编译) |
 | Cargo registry | 低(重新下载) |
 

@@ -79,6 +79,20 @@ pub fn rules(dirs: &directories::BaseDirs) -> Vec<Rule> {
         rebuild_cost_secs: Some(300),
     });
 
+    // Yarn <cache>/Yarn(与 npm 同类:内容寻址包缓存;实测 1.7G)
+    let yarn = cache.join("Yarn");
+    out.push(Rule {
+        id: "yarn_cache".into(),
+        tool: "yarn".into(),
+        tier: Tier::Regenerable,
+        allowed_roots: vec![yarn],
+        target: TargetSpec::Glob { pattern: "*".into() },
+        retention: Retention::All,
+        process_guard: None,
+        reversible: true,
+        rebuild_cost_secs: Some(60),
+    });
+
     // Homebrew(macOS only)
     #[cfg(target_os = "macos")]
     {
@@ -93,6 +107,23 @@ pub fn rules(dirs: &directories::BaseDirs) -> Vec<Rule> {
             process_guard: None,
             reversible: true,
             rebuild_cost_secs: Some(60),
+        });
+
+        // 旧版 portable-ruby(等效 `brew cleanup`,实测 4 个旧版 ~140M)。
+        // Homebrew 只用最新版,KeepLatest(1) 按 mtime 保留当前版、清旧版。
+        // 路径按官方 ARM 布局 /opt/homebrew;Intel 布局(/usr/local)在系统卷侧被
+        // path_guardian 拒绝,规则自然空转,不做特判。
+        let portable_ruby = PathBuf::from("/opt/homebrew/Library/Homebrew/vendor/portable-ruby");
+        out.push(Rule {
+            id: "homebrew_portable_ruby".into(),
+            tool: "homebrew".into(),
+            tier: Tier::Safe,
+            allowed_roots: vec![portable_ruby],
+            target: TargetSpec::Glob { pattern: "*".into() },
+            retention: Retention::KeepLatest { n: 1 },
+            process_guard: None,
+            reversible: true,
+            rebuild_cost_secs: None,
         });
     }
 
